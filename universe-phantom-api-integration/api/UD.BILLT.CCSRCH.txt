@@ -1,0 +1,764 @@
+    SUBROUTINE UD.BILLT.CCSRCH(iList,oList,eList)
+***************************************************************************
+* PROCESSING DESCRIPTION:
+*    Payment API service subroutine used by phantom batch processes to manage
+*    buyer account inclusion, exclusion, and deletion via external payment APIs.
+*
+* PROCESSING TYPE:
+*    Called from UD.PH.BILLT.PAY.SVC (phantom batch process)
+*    https://api-docs.aws-prod.billtrust.com/......
+*
+*    - GET / PUT requests use UniVerse UDO-based HTTP integration
+*    - DELETE requests use cURL execution via OS command for compatibility
+*
+* FEATURES:
+*    - Batch processing with throttling and retry logic
+*    - Dynamic JSON payload creation using UDO
+*    - Multi-value input handling
+*    - HTTP request handling (GET, PUT, DELETE)
+*    - Error handling and response parsing
+*
+* NOTES:
+*    - Designed for high-volume API processing (10k+ records)
+*    - Supports environment-based configuration (DEV / TEST / PROD)
+*    - Control record: .... will contain the urls,api,info
+*
+* * The following may be helpful during debugging/stepping through the code
+* UDO Status codes:
+* EQU UDO_SUCCESS   TO    0
+* EQU UDO_ERROR     TO   -1
+* EQU UDO_INVALIDHANDLE   TO   -2
+*
+* UDO Value Types:
+* 0 = UDO_FALSE  (If valueType = 0 - value has the word false with NO quotes)
+* 1 = UDO_TRUE   (If valueType = 1 - value has the word true with NO quotes)
+* 2 = UDO_NULL   (If valueType = 2 - value has the word null with NO quotes)
+* 3 = UDO_NUMBER (If valueType = 3 - value has a number with NO quotes)
+* 4 = UDO_STRING (If valueType = 4 - value is surrounded by quotes)
+* 5 = UDO_ARRAY  (If valueType = 5 - value is a list with open)
+* 6 = UDO_OBJECT (If valueType = 6 - value is a dictionary with a key:value pair)
+*
+* Universe _does_ honor some redirect requests automatically,
+* such as a 302 response for a GET request, but it ignores others such as a 302 response for a POST request.
+* Redirect codes:
+*   300 = Multiple choice...
+*   301 = Moved Permanently (archiaic)
+*   302 = Found (Temporary redirect, archaic)
+*   303 = Temporary redirect, See Other (use GET)
+*   304 = Not Modified (Per request headers, you already have this)
+*   305 = Use Proxy  (A type of improper request)
+*   307 = Temporary Redirect
+*   308 = Permament Redirect
+*
+* PARAMETERS:
+*        Input:
+*           iList<1>  = httpMethod             - required (GET/PUT/DELETE)
+*           iList<2>  = uri                    - required
+*           iList<3>  = restrictionType        - Inclusion/Exclusion/NoRestriction)
+*           iList<4>  = jsonPayload            - request body array of ["1234", "8675309"] cust ids
+*           iList<5>  = custCnt                - if over 10k then will have to send
+*           iList<6>  = env                    - env dev-test-prod for logging
+*           iList<7>  = httpTimeOut            - 2 minutes
+*           iList<8>  = apiLogFlag             - (1=true turn on logging API.LOGS)
+*           iList<9>  = protocolLogLevel       - (numeric)
+*           iList<10> = useProtocolLogging     - (ON/OFF)
+*           iList<11> = httpVersion            - 1.1
+*           iList<12> = loggerName             - program name date*time
+*           iList<13> = tenantId               - part of the uri
+*           iList<14> = maxRequestCnt          - 10k
+*           iList<15> = sleepTime
+*           iList<16> = apiKey
+*           iList<17> = header
+*           iList<18> = headerValue
+*           iList<19> = troubleShooting        - 1=true crt to screen
+*
+*        Output:
+*           oList<1> = httpStatusCode
+*           oList<2> = correlationId
+*           oList<3> = responseHeaders
+*           oList<4> = responseData
+*
+*        Error:
+*           eList<1> = svrStatus/Error Status           - (-1 hard sys errors should be alerted default to 0)
+*           eList<2> = svrMessage/Error Message         - Message can be from sub call with eeList assosiation in programs
+*           eList<3> = svrCtrlCode/Error Control Code   - (1,2,3,etc = this is so it is easier to find the issue in the program)
+*           eList<4> = svrCtrlName/Error Control Name   - Content ID for error message (errSystem, errRead, errWrite, errNoCust,
+*
+***********************************************************************************************************************
+* MODIFICATIONS:
+* 04.10.25 - bird - TICKET.NUMBER - Initial coding
+***********************************************************************************************************************
+*
+******************
+* INITIALIZATION *
+******************
+
+$include UNIVERSE.INCLUDE UDO.H
+      rtn = UDOSetOption(UDOOPTION_OUTPUTMODE, UDO_OUTPUT_COMPACT)  ;* format json compact no line feeds
+$include UNIVERSE.INCLUDE OSDEF.H
+
+      *-------------------------------------------------*
+      * Input Variables                                 *
+      *-------------------------------------------------*
+      httpMethod         = iList<1>
+      uri                = iList<2>
+      restrictionType    = iList<3>      ;* Inclusion/Exclusion
+      jsonPayload        = iList<4>
+      custIdCnt          = iList<5>      ;* not required add custIdCnt to email on errors 10k we have a rateLimit
+      env                = iList<6>      ;* env dev-test-prod for logging&emailing myself emails or team
+      httpTimeOut        = iList<7>
+      apiLogFlag         = iList<8>      ;* (1=true turn on logging API.LOGS)
+      protocolLogLevel   = iList<9>      ;* (numeric)
+      useProtocolLogging = iList<10>     ;* (ON/OFF)
+      httpVersion        = iList<11>     ;* 1.1
+      loggerName         = iList<12>     ;* prgName date time env
+      tenantId           = iList<13>
+      maxRequestCnt      = iList<14>
+      sleepTime          = iList<15>
+      apiKey             = iList<16>
+      header             = iList<17>
+      headerValue        = iList<18>
+      troubleShooting    = iList<19>
+
+      *-------------------------------------------------*
+      * Output Variables                                *
+      *-------------------------------------------------*
+
+      oList = ''
+      equ tab to char(9), lf to char(10), cr to char(13), crlf to char(13):char(10)
+
+      * equate eList
+      eList = ''
+      equ svrStatus to eList<1>,
+         svrMessage to eList<2>,
+         svrCtrlName to eList<3>,
+         svrCtrlCode to eList<4>
+
+      *-------------------------------------------------*
+      * GENERAL ENVIRONMENT                             *
+      *-------------------------------------------------*
+
+      pgmName = "UD.BILLT.CCSRCH"
+      requestStarted = time()
+      userId =  upcase(@logname)
+      batchCnt = 0
+      apiLogId = pgmName
+      responseData = ''
+      responseHeaders = ''
+      corrIdValue = ''
+
+****************
+*   Open Files *
+****************
+
+      fileName = 'MSG-OUT'
+      call UT.OPEN.FILE(fileName,msgOutFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 1
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         return
+      end
+
+****************
+* MAIN PROGRAM *
+****************
+
+      if httpMethod = 'GET' then
+         gosub sendBatchWithRetries
+         return
+      end
+
+      * Step 1: Create array for buyerAccounts
+      result = UDOCreate(UDO_ARRAY, buyerArray)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[UDOCreate buyerArray] ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 2
+         svrCtrlName = 'errSystem'
+         svrMessage = "[UDOCreate buyerArray] ":errorMessage
+         return
+      end
+
+      * 1:1 Build buyerarray and send api batches if over max 10k
+      custCnt = dcount(jsonPayload, @vm)
+      for xx = 1 to custCnt
+         custId = jsonPayload<1,xx>
+
+         * Append to buyerArray
+         result = UDOArrayAppendItem(buyerArray, custId)
+         if result = UDO_ERROR then
+            result = UDOGetLastError(errorCode, errorMessage)
+            if troubleShooting = @true then crt "[Error appending to buyerArray] ":errorMessage
+            result = UDOFree(buyerArray)
+            svrStatus = -1
+            svrCtrlCode = 3
+            svrCtrlName = 'errSystem'
+            svrMessage = "[Error appending to buyerArray] ":errorMessage
+            return
+         end
+
+         batchCnt += 1
+
+         begin case
+            * Case: Full batch reached (10k)
+            case batchCnt => maxRequestCnt
+               gosub sendBatchWithRetries
+               * Only Free UDO request body as buyerArray is nested object
+               result = UDOFree(udoRequestBody)
+               if result = UDO_ERROR then
+                  result = UDOGetLastError(errorCode, errorMessage)
+                  if troubleShooting = @true then crt "[UDOFree udoRequestBody Error] ":errorMessage
+                  svrStatus = -1
+                  svrCtrlCode = 4
+                  svrCtrlName = 'errSystem'
+                  svrMessage = "[UDOFree udoRequestBody Error] ":errorMessage
+                  return
+               end
+
+               if troubleShooting = @true then
+                  crt "[Batch sent cnt]: ":batchCnt:" Sleeping for ": sleepTime: " seconds..."
+               end
+
+               sleep sleepTime
+
+               * Recreate buyerArray for the rest of the selected
+               result = UDOCreate(UDO_ARRAY, buyerArray)
+               if result = UDO_ERROR then
+                  result = UDOGetLastError(errorCode,errorMessage)
+                  if troubleShooting = @true then crt "[UDOArray buyerArray] ":errorMessage
+                  svrStatus = -1
+                  svrCtrlCode = 5
+                  svrCtrlName = 'errSystem'
+                  svrMessage = "[UDOArray buyerArray] ":errorMessage
+                  return
+               end
+
+               batchCnt = 0
+
+            * CASE 2: Last record in loop AND it's not a full batch (leftovers)
+            case (xx = custCnt) and (batchCnt > 0)
+               gosub sendBatchWithRetries
+               result = UDOFree(udoRequestBody)
+               if result = UDO_ERROR then
+                  result = UDOGetLastError(errorCode,errorMessage)
+                  if troubleShooting = @true then crt "[UDOFree udoRequestBody Error] ":errorMessage
+                  svrStatus = -1
+                  svrCtrlCode = 6
+                  svrCtrlName = 'errSystem'
+                  svrMessage = "[UDOFree udoRequestBody Error] ":errorMessage
+                  return
+               end
+            * DEFAULT CASE: continue accumulating
+            case 1
+               continue
+         end case
+
+       next xx
+
+       return
+
+*********************
+sendBatchWithRetries:
+*********************
+
+      retryApi = @false
+
+      * ----------------------------------------
+      * Step 1: Set HTTP version to use for the request
+      * - Optional but ensures consistent version (1.1 or 2.0)
+      * ----------------------------------------
+      result = setHTTPDefault('VERSION', httpVersion)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[setHTTPDefault VERSION] ":errorMessage
+         begin case
+            case result = 2
+               svrMessage = 'Could not set HTTP default settings - Invalid option value: ':errorMessage
+            case 1
+               svrMessage = 'Could not set HTTP default settings - Invalid option name: ':errorMessage
+         end case
+         svrStatus = -1
+         svrCtrlCode = 7
+         svrCtrlName = 'errSystem'
+         return
+      end
+
+      * ----------------------------------------
+      * Step 2: Create a secure HTTP context
+      * - This establishes a reusable session and encryption state
+      * ----------------------------------------
+      context = ""
+      result = createSecurityContext(context, "")
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[createSecurityContext]: ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 8
+         svrCtrlName = 'errSystem'
+         svrMessage = "[createSecurityContext]: ":errorMessage
+         return
+      end
+
+      * ----------------------------------------
+      * Step 3: Create the actual secure HTTP request
+      * - This returns a handle (requestHandle) for configuring and submitting the request
+      * ----------------------------------------
+      requestUri = change(uri,'{tenantId}',tenantId)
+      result = createSecureRequest(requestUri, httpMethod, requestHandle, context)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[createSecureRequest]: ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 9
+         svrCtrlName = 'errSystem'
+         svrMessage = "[createSecureRequest]: ":requestUri:" Error: ":errorMessage
+         return
+      end
+
+      * ----------------------------------------
+      * Step 4: Set required HTTP headers for the request
+      * - Content-Type defines payload format
+      * ----------------------------------------
+      result = setRequestHeader(requestHandle,"accept","application/json")
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[setRequestHeader accept]: ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 10
+         svrCtrlName = 'errSystem'
+         svrMessage = "[setRequestHeader accept]: ":errorMessage
+         return
+      end
+
+      result = setRequestHeader(requestHandle,"Content-Type","application/json;char=utf-8")
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[setRequestHeader accept]: ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 11
+         svrCtrlName = 'errSystem'
+         svrMessage = "[setRequestHeader Content-Type]: ":errorMessage
+         return
+      end
+
+      result = setRequestHeader(requestHandle,"X-Billtrust-Api-Key",apiKey)
+      if result # 0 then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[setRequestHeader X-Billtrust-Api-Key]: ":errorMessage
+         begin case
+            case result = 0        ; * success
+               svrMessage = ''
+            case result = 1        ; * invalid request handle
+               svrMessage = "invalid request handle"
+            case result = 2        ; * invalid parameter
+               svrMessage = "invalid parameter was passed to the request"
+            case result = 3        ; * bad content type
+               svrMessage = "bad content type was assigned to the request"
+            case 1
+               svrMessage = "unknown error - addrequestparameter"
+         end case
+         svrStatus = -1
+         svrCtrlCode = 12
+         svrCtrlName = 'errSystem'
+         svrMessage := "[setRequestHeader X-Billtrust-Api-Key]: ":errorMessage
+         return
+      end
+
+      for apiRetryCnt = 1 to 3
+         begin case
+            case httpMethod = 'GET'
+               gosub getApi
+            case httpMethod = 'PUT'
+               gosub putApi
+            case httpMethod = 'DELETE'
+               gosub deleteApi
+            case 1
+               gosub getApi
+           end case
+
+         if not(retryApi) then exit  ;* Exit loop on success
+
+      next apiRetryCnt
+
+      return
+
+*******
+getApi:
+*******
+
+      responseData = '' ; responseHeaders = ''
+
+      * ----------------------------------------
+      * Step 6: Submit the request
+      * - This sends the HTTP request using the secure context and handles response
+      * ----------------------------------------
+      result = submitRequest(requestHandle, httpTimeOut, '', responseHeaders, responseData, httpStatus)
+      httpStatusCode = httpStatus<1,1>
+      requestElapsedTime = time() - requestStarted
+      if result <> 0 then
+         begin case
+            case result = 99
+               svrMessage = 'Unable to submit HTTP request - Failed to obtain a license FOR an iPHANTOM process'
+            case result = 4
+               svrMessage = 'Unable to submit HTTP request - Other errors (please create http log)'
+            case result = 3
+               svrMessage = 'Unable to submit HTTP request - Network error (unable to reach host)'
+               retryApi = @true
+               * return unless we're on the last attempt
+               if apiRetryCnt < 3 then return
+            case result = 2
+               svrMessage = 'Unable to submit HTTP request - Call timed out'
+               retryApi = @true
+               * return unless we're on the last attempt
+               if apiRetryCnt < 3 then return
+            case 1
+               svrMessage = 'Unable to submit HTTP request - Invalid request handle'
+         end case
+         svrStatus = -1
+         svrCtrlCode = 13:"-":httpStatusCode
+         svrCtrlName = 'errSystem'
+         return
+      end
+
+      if troubleShooting = @true then
+         crt
+         crt 'URL: ':uri
+         crt 'Result Status: ':result
+         crt 'HTTP Status: ':httpStatus
+         crt 'Elapsed Time: ':requestElapsedTime
+         crt
+         crt 'Response Headers: '
+         crt responseHeaders
+         crt
+         crt 'Response Data:'
+         crt responseData
+      end
+
+      if httpStatusCode = "200" then
+         result = udoRead(responseData, UDOFORMAT_JSON, udoResponseJson)
+         if assigned(udoResponseJson) then
+            corrIdValue = ''
+            result = UDOGetProperty(udoResponseJson, "correlationId", corrIdValue, corrIdType)
+         end
+      end else
+         svrStatus = -1
+         svrCtrlCode = 23:"-":httpStatusCode
+         svrCtrlName = 'errSystem'
+         return
+      end
+
+      oList<1> = httpStatusCode
+      oList<2> = corrIdValue
+      oList<3> = responseHeaders
+      oList<4> = responseData
+
+      return
+
+
+
+*******
+putApi:
+*******
+
+      * ----------------------------------------
+      * Step 5: Build the JSON request body using UDO
+      * - Use UDOCreate (UDO_OBJECT) to create JSON root
+      * - Use UDO_ARRAY for buyerAccounts
+      * - Set values using UDOSetProperty
+      * ----------------------------------------
+      udoRequestBody = ''
+      result = UDOCreate(UDO_OBJECT, udoRequestBody)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode, errorMessage)
+         if troubleShooting = @true then crt "[UDO Error] ":errorMessage
+         result = UDOFree(udoRequestBody)
+         svrStatus = -1
+         svrCtrlCode = 14
+         svrCtrlName = 'errSystem'
+         svrMessage = "[UDO Error]":errorMessage
+         return
+      end
+
+      result = UDOSetProperty(udoRequestBody, "restrictionType", restrictionType)
+      result = UDOSetProperty(udoRequestBody, "buyerAccounts", buyerArray)
+
+      * Write out the UDO object properties
+      result = udoWrite(udoRequestBody,UDOFORMAT_JSON,requestJsonBody)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[UDO Error]: ":errorMessage
+         svrStatus = -1
+         svrCtrlCode = 15
+         svrCtrlName = 'errSystem'
+         svrMessage = "[UDO Write]":errorMessage
+         result = UDOFree(udoRequestBody)
+         return
+      end
+
+      * Convert json line feed or it will error on submit
+      requestJsonBody = change(requestJsonBody,tab,'')
+      requestJsonBody = change(requestJsonBody,lf,'')
+
+      * Enable protocolLogging for submit
+      * logLevel 10,20,50,100 level is set on control record and passed in
+      result = protocolLogging(@PATH:'/msg-out/':loggerName,useProtocolLogging,protocolLogLevel)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[UDO Error]: ":errorMessage
+         result = UDOFree(udoRequestBody)
+         return
+      end
+
+      ** jsonPayload = '"buyerAccounts":["90956", "441299"]}"'
+      * Step 6: Submit request
+      result = submitRequest(requestHandle,httpTimeOut,requestJsonBody,responseHeaders,responseData,httpStatus)
+      requestElapsedTime = time() - requestStarted
+      httpStatusCode = httpStatus<1,1>
+      if result <> 0 then
+         begin case
+            case result = 99
+               svrMessage = 'Unable to submit HTTP request - Failed to obtain a license FOR an iPHANTOM process'
+            case result = 4
+               svrMessage = 'Unable to submit HTTP request - Other errors (please create http log)'
+            case result = 3
+               svrMessage = 'Unable to submit HTTP request - Network error (unable to reach host)'
+               retryApi = @true
+               * return unless we're on the last attempt
+               if apiRetryCnt < 3 then return
+            case result = 2
+               svrMessage = 'Unable to submit HTTP request - Call timed out'
+               retryApi = @true
+               * return unless we're on the last attempt
+               if apiRetryCnt < 3 then return
+            case 1
+               svrMessage = 'Unable to submit HTTP request - Invalid request handle'
+               svrStatus = -1
+               svrCtrlCode = 16:"-":httpStatusCode
+               svrCtrlName = 'errSystem'
+               return
+         end case
+      end
+
+      * Disable protocolLogging after submit so logs dont fill up
+      result = protocolLogging(@PATH:'/msg-out/':loggerName,"OFF",protocolLogLevel)
+      if result = UDO_ERROR then
+         result = UDOGetLastError(errorCode,errorMessage)
+         if troubleShooting = @true then crt "[protocolLogging] ":errorMessage
+         result = UDOFree(udoRequestBody)
+      end
+
+      if troubleShooting = @true then
+         * crt "Json Payload: ":requestJsonBody   ;* NOTES: Very large turn on when needed
+         crt
+         crt 'Method: ':httpMethod
+         crt 'Uri: ':requestUri
+         crt 'Result Status: ':result
+         crt 'HTTP Status: ':httpStatus
+         crt 'Elapsed Time: ':requestElapsedTime
+         crt
+         crt 'Response Headers: '
+         crt responseHeaders
+         crt
+         crt 'Response Data:'
+         crt responseData
+      end
+
+*{
+*    "status": "Failed",
+*    "errorReferenceId": "Root=1-681000c2-66b8616754427b3a386cb459",
+*    "errors": [
+*        "Buyer account: '645979' already exists on Inclusion list."
+*    ],
+*    "reasonCode": "DUPLICATE_BUYER_ACCOUNT"
+*}
+      if httpStatusCode = "200" then
+         result = udoRead(responseData, UDOFORMAT_JSON, udoResponseJson)
+         if assigned(udoResponseJson) then
+            elementType = '' ; elementValue = ''
+            result = UDOGetProperty(udoResponseJson, "correlationId", elementValue, elementType)
+            if result = UDO_ERROR then
+               result = UDOGetLastError(errorCode,errorMessage)
+               if troubleShooting = @true then crt "[udoRead]: ":errorMessage
+            end else
+               corrIdValue = elementValue
+            end
+
+            *  errors array errType = 5
+            elementType = '' ; elementValue = ''
+            result = UDOGetProperty(udoResponseJson,"errors",elementValue,elementType)
+            if result = UDO_ERROR then
+               result = UDOGetLastError(errorCode,errorMessage)
+               if troubleShooting = @true then crt "[UDOGetProperty errors ] ":errorMessage
+            end
+         end else
+            if troubleShooting = @true then crt "UDO read failed or response was empty."
+            svrStatus = -1
+            svrCtrlCode = 17
+            svrCtrlName = 'errSystem'
+            svrMessage = "[udoResponseJson]":errorMessage
+            return
+         end
+      end else
+         svrStatus = -1
+         svrCtrlCode = 18:"-":httpStatusCode
+         svrCtrlName = 'errSystem'
+         svrMessage = "[udoResponseJson]":responseData
+
+         result = udoRead(responseData, UDOFORMAT_JSON, udoResponseJson)
+         if result # UDO_SUCCESS or not(assigned(udoResponseJson)) then
+            svrMessage = "[udoResponseJson] parse failed: ":responseData
+         end else
+            * Extract errorReferenceId
+            elementType = '' ; elementValue = ''
+            result = UDOGetProperty(udoResponseJson, "errorReferenceId", elementValue, elementType)
+            if result = UDO_SUCCESS then
+               corrIdValue = elementValue
+            end
+
+            * Extract reasonCode
+            elementType = '' ; elementValue = ''
+            result = UDOGetProperty(udoResponseJson, "reasonCode", elementValue, elementType)
+            if result = UDO_SUCCESS then
+               reasonCode = elementValue
+            end
+
+            * Extract errors array
+            elementType = '' ; elementValue = ''
+            result = UDOGetProperty(udoResponseJson, "errors", elementValue, elementType)
+
+            if result = UDO_SUCCESS then
+               if elementType = 5 then ;* UDO_ARRAY
+                  tempJson = ''
+                  result = UDOWrite(elementValue, UDOFORMAT_JSON, tempJson)
+                  if result = UDO_SUCCESS then
+                     result = udoRead(tempJson, UDOFORMAT_JSON, errorArray)
+                     if result = UDO_SUCCESS and assigned(errorArray) then
+                        errDetail = tempJson
+                     end
+                  end
+               end
+            end
+
+            * Build readable message
+            svrMessage = "ErrorRef: ":corrIdValue:", Reason: ":reasonCode:" Err Detail: ":errDetail
+         end
+
+      end
+
+      oList<1> = httpStatusCode
+      oList<2> = corrIdValue
+      oList<3> = responseHeaders
+      oList<4> = responseData
+
+      return
+
+**********
+deleteApi:
+**********
+*  if the passed in value does not work this is for ref
+*      jsonPayload = '{ "buyerAccounts": ['
+*      jsonPayload := '"' : '441229' : '"'
+*      jsonPayload := '] }'***
+
+
+     * ----------------------------------------
+     * Step 5: Build the JSON request body using UDO
+     * - Use UDOCreate (UDO_OBJECT) to create JSON root
+     * - Use UDO_ARRAY for buyerAccounts - Set values using UDOSetProperty
+     *----------------------------------------
+     udoRequestBody = ''
+     result = UDOCreate(UDO_OBJECT, udoRequestBody)
+     if result = UDO_ERROR then
+        result = UDOGetLastError(errorCode, errorMessage)
+        if troubleShooting = @true then crt "[UDO Create udoRequestBody]: ":errorMessage
+        svrStatus = -1
+        svrCtrlCode = 19
+        svrCtrlName = 'errSystem'
+        svrMessage = "[UDO Create udoRequestBody ]":errorMessage
+        return
+     end
+
+     * delete buyerArray in udoRequestBody
+     result = UDOSetProperty(udoRequestBody, "buyerAccounts", buyerArray)
+     if result = UDO_ERROR then
+        result = UDOGetLastError(errorCode,errorMessage)
+        if troubleShooting = @true then crt "[UDOSetProperty buyerAccounts]: ":errorMessage
+        svrStatus = -1
+        svrCtrlCode = 20
+        svrCtrlName = 'errSystem'
+        svrMessage = "[UDOSetProperty buyerAccounts: ]":errorMessage
+        result = UDOFree(udoRequestBody)
+        return
+     end
+
+     * Write out the UDO object properties
+     result = udoWrite(udoRequestBody,UDOFORMAT_JSON,requestJsonBody)
+     if result = UDO_ERROR then
+        result = UDOGetLastError(errorCode,errorMessage)
+        if troubleShooting = @true then crt "[UDO Error] ":errorMessage
+        svrStatus = -1
+        svrCtrlCode = 21
+        svrCtrlName = 'errSystem'
+        svrMessage = "[UDO Write]: ":errorMessage
+        result = UDOFree(udoRequestBody)
+        return
+     end
+
+      requestData = requestJsonBody      ;* jsonPayload
+
+      contentType = 'application/json; charset=utf-8'
+      convert char(10) to '' in requestData
+      requestData = change(requestData,'"','\"')
+
+      * We want the http code in the output
+      outputFormat = "\n%{http_code}"
+
+      * Create and execute the cURL command
+      curlCmd = \curl -sL -w "\:outputFormat:\" -X DELETE -H "X-Billtrust-Api-Key: \:apiKey:\" -H "Content-Type: \:contentType:\" -d "\:requestData:\" \:requestUri
+
+      * Create and execute the cURL command
+      curlResponse = EXECUTE.OS.COMMAND(curlCmd)
+
+      * Parse the response
+      httpStatusCode = curlResponse<2>+0
+      responseData = curlResponse<1>
+      requestElapsedTime = time() - requestStarted
+
+      if troubleShooting = @true then
+         crt
+         crt 'Curl Cmd: ':curlCmd
+         crt 'HTTP Status: ':httpStatusCode
+         crt 'Elapsed Time: ':requestElapsedTime
+         crt
+         crt "API Key: ":apiKey
+         crt 'Response Headers: '
+         crt responseHeaders
+         crt
+         crt 'Curl Response:'
+         crt responseData
+      end
+
+      if httpStatusCode = "200" then
+         result = udoRead(responseData, UDOFORMAT_JSON, udoResponseJson)
+         if assigned(udoResponseJson) then
+            corrIdValue = ''
+            result = UDOGetProperty(udoResponseJson, "correlationId", corrIdValue, corrIdType)
+         end
+      end else
+         svrStatus = -1
+         svrCtrlCode = 22:"-":httpStatusCode
+         svrCtrlName = 'errSystem'
+         svrMessage = "[udoResponseJson]":responseData
+         return
+      end
+
+      oList<1> = httpStatusCode
+      oList<2> = corrIdValue
+      oList<3> = responseHeaders
+      oList<4> = responseData
+
+      return

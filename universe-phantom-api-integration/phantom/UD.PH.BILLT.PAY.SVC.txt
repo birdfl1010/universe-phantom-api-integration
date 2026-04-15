@@ -1,0 +1,814 @@
+    SUBROUTINE UD.PH.BILLT.PAY.SVC
+** Version# 0.0001 - 05/12/2025 - 09:09am - RB - eclipse
+***************************************************************************************
+* # UniVerse Phantom API Integration Example
+*
+* This project demonstrates a UniVerse Pick Basic phantom (batch) process that integrates ERP customer data with an external API.
+* Naming follows a structured enterprise convention for batch processing routines
+*
+* ## What This Shows
+* - Batch (phantom) job design in UniVerse
+* - Change data detection using MAINT.LOG
+* - Multi-value database processing
+* - API integration using UniVerse UDO (JSON handling)
+* - Inclusion / Exclusion / Delete logic patterns
+* - Error handling, logging, and notification
+*
+* ## Technologies
+* - Rocket UniVerse / Pick Basic
+* - Multi-value database structures
+* - UniVerse UDO (JSON)
+* - REST-style API integration
+*
+* ## Notes
+* All sensitive or environment-specific details have been removed.
+* This is intended for demonstration of architecture and coding patterns.
+*
+***************************************************************************
+* PROCESSING DESCRIPTION:
+*   This routine (UD.PH.BILLT.PAY.SVC) manages synchronization between
+*   UniVerse customer data and the Billtrust Payment Acceptance Rules API.
+*
+*   It evaluates customers' eligibility for credit card payments and
+*   surcharge rules, based on data stored in the UD.CUST.FIN file and
+*   tracked via MAINT.LOG entries.
+*
+*   This process is designed to run as a phantom job typically twice a day.
+*   The service retrieves configuration details (e.g., endpoint URLs,
+*   tenant ID, API keys, and timeouts) from a control record UD.PH.BILLT.PAY.SVC, allowing
+*   it to run in multiple environments (DEV, TEST, PROD) without code changes.
+*
+*   PROCESS OVERVIEW: https://api-docs.aws-prod.billtrust.com/services/payment-rules/
+*     - Pilot mode selects eligible customer records using configurable criteria.
+*     - Uses MAINT.LOG to detect changes to the UD.CUST.FIN file.
+*     - Reads the current payment and surcharge flags for each customer.
+*     - Compares with prior historical values stored in attr<3> to determine:
+*     - Credit card state history is stored in UD.CUST.FIN<3>, but is only used
+*       to determine if a DELETE operation is required. A delete is triggered when
+*       the flag transitions from 0 to 1 or '' to 1 meaning the customer should
+*       be removed from the inclusion list. After the delete, the flag is updated
+*       to 1 to suppress repeat deletes in future runs.
+*     - Sends requests to the appropriate Billtrust endpoints:
+*           Credit Card Buyer Account List: https://arc-aegis.billtrust.com/......
+*           Surcharging Buyer Account List: https://arc-aegis.billtrust.com/......
+*
+*   LOGGING & HISTORY:
+*     - Writes to MAINT.LOG using MAINT.LOG.CMT.
+*     - Tracks prior state in UD.CUST.FIN<3> to detect needed deletions.
+*     - Logging is phantom-safe and includes timestamps and summary output.
+*     - API failures or unexpected responses generate email alerts
+*       automatically to the developer and analyst team.
+*     - If logging is enabled, a summary of each run (success/failure)
+*       is also emailed to the same recipients after execution.
+*
+* The following may be helpful during debugging/stepping through the code
+* UDO Value Types:
+* 0 = UDO_FALSE  (If valueT   xzype = 0 - value has the word false with NO quotes)
+* 1 = UDO_TRUE   (If valueType = 1 - value has the word true with NO quotes)
+* 2 = UDO_NULL   (If valueType = 2 - value has the word null with NO quotes)
+* 3 = UDO_NUMBER (If valueType = 3 - value has a number with NO quotes)
+* 4 = UDO_STRING (If valueType = 4 - value is surrounded by quotes)
+* 5 = UDO_ARRAY  (If valueType = 5 - value is a list with open)
+* 6 = UDO_OBJECT (If valueType = 6 - value is a dictionary with a key:value pair)
+*
+* PARAMETERS:
+*        Error:
+*           eList<1> = svrStatus/Error Status          ;* (-1 hard sys errors should be alerted default to 0)
+*           eList<2> = svrMessage/Error Message        ;* Message can be from sub call with eeList assosiation in programs
+*           eList<3> = svrCtrlCode/Error Control Code  ;* (1,2,3,etc = this is so it is easier to find the issue in the program)
+*           eList<4> = svrCtrlName/Error Control Name  ;* (errSystem, errRead, errWrite, errNoCust,
+*
+*
+***********************************************************************************************************************
+* MODIFICATIONS:
+* 04.11.25 - bird - TICKET.NUM - Initial coding
+***********************************************************************************************************************
+******************
+* INITIALIZATION *
+******************
+
+$include UNIVERSE.INCLUDE UDO.H
+   result = UDOSetOption(UDOOPTION_OUTPUTMODE, UDO_OUTPUT_COMPACT) ;* makes json return compact no line feeds etc
+
+      declare GCI getpid
+
+      *-------------------------------------------------*
+      * Output Variables                                *
+      *-------------------------------------------------*
+
+      oList = ""
+      equ tab to char(9), lf to char(10), cr to char(13), crlf to char(13):char(10)
+
+      * equate eList
+      eList = ''
+      equ svrStatus to eList<1>,
+         svrMessage to eList<2>,
+         svrCtrlName to eList<3>,
+         svrCtrlCode to eList<4>
+
+      *-------------------------------------------------*
+      * GENERAL ENVIRONMENT                             *
+      *-------------------------------------------------*
+
+      pgmName = "UD.PH.BILLT.PAY.SVC"
+      requestStarted = time()
+      userId =  upcase(@logname)
+      beginDate = date()
+      beginTime = int(time())
+
+      ** Main program var **
+      stmt1 = ''
+      runMsg = ''
+
+      batchCount = 0
+      selectCnt = 0
+      pilotMode = @false
+      ccIncludeList = ''
+      ccExcludeList = ''
+      ccDeleteList = ''
+      surchargeIncludeList = ''
+      surchargeExcludeList = ''
+      httpTimeout = ''
+      buyerArray = ''
+      errorMessageList = ''
+      infoMessageList = ''
+      cntExList = 0
+      cntInList = 0
+      cntDeList = 0
+      uri = ''
+      entityMaintLogId = ''
+      phantomMsg = ''
+      cmtVariable = ''
+      nextLogId = ''
+
+****************
+*   Open Files *
+****************
+
+      fileName = 'UD.CONTROL'
+      call UT.OPEN.FILE(fileName,ctrlFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 1
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         gosub logMsg
+         return
+      end
+
+      fileName = 'PHANTOM.STATUS'
+      call UT.OPEN.FILE(fileName,phstFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 2
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         gosub logMsg
+         return
+      end
+
+      fileName = 'MSG-OUT'
+      call UT.OPEN.FILE(fileName,msgOutFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 3
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         gosub logMsg
+         return
+      end
+
+      fileName = 'MAINT.LOG'
+      call UT.OPEN.FILE(fileName,maintLogFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 4
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         gosub logMsg
+         return
+      end
+
+      fileName = 'UD.CUST.FIN'
+      call UT.OPEN.FILE(fileName,udCustFinFile,errMsg,yes,'')
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 5
+         svrCtrlName = 'errFileOpen'
+         svrCtrlMessage = pgmName:' ':errMsg:' FileName: ':fileName
+         runMsg = svrStatus:' ':svrCtrlCode:' ':svrCtrlName:' ':svrCtrlMessage
+         gosub logMsg
+         return
+      end
+
+****************
+* MAIN PROGRAM *
+****************
+
+      gosub startUp
+      gosub runSession
+      gosub closeUp
+
+      return
+
+***********
+runSession:
+***********
+
+      * select entity then select MAINT.LOG and step backwards
+      * perform stmt1 # active select list
+
+      if not(system(11)) then
+         clearselect
+         stmt1 = tclCommand
+         hush on
+         * Example of select 'FILE WITH V/C = "C" AND EXCL_FROM_INDEX # "1" AND DIVISIONBYHBR = "HVAC" '
+         crt stmt1
+         phantomMsg = 'Selecting MAINT.LOG or Entity file::UD.PH.BILLT.PAY.SVC:: ':oconv(date(),'D4/'):'*':oconv(time(),'mth')
+         gosub logMsg
+         perform stmt1
+         hush off
+      end
+
+      * If the statement above did not produce anything go log a couple of types of messages depending on how process is being ran
+       if not(system(11)) then
+          clearselect
+          phantomMsg = 'No Records selected:: UD.PH.BILLT.PAY.SVC ': quote(oconv(date(),'D4/')):'*':oconv(time(),'mt')
+          gosub logMsg
+          return
+       end
+
+      * uv std - always save to list
+      selectv 0 to btCustList
+      selectCnt = @selected
+
+      done = @false
+      loop
+         readnext custId from btCustList else done = @true ;* Exit loop when no more records
+      until done do
+         selectCnt = @selected
+
+         * Only check all the logs if not in pilot mode
+         * Find if UD.CUST.FIN file has changed if we are not running the pilot
+         if pilotMode = @true then
+            buyerArray<1,-1> = custId
+         end else
+            * main record MAINT.LOG ENTITY~645979
+            entityMaintLogId = 'ENTITY':"~":custId
+
+            read maintLogRecord from maintLogFile,entityMaintLogId then
+               nextLogId = maintLogRecord<1>
+
+               maintLogRecord = ''
+               ccFlagHist = ''
+
+               foundUDCustFin = @false
+               innerDone = @false
+
+               loop until innerDone or foundUDCustFin do
+                  * next record MAINT.LOG ENTITY~645979~20
+                  read maintLogRecord from maintLogFile,'ENTITY':"~":custId:"~":nextLogId else
+                     innerDone = @true
+                  end
+
+                  * Check if file changed is UD.CUST.FIN and within the required date range maintLogFile = "UD.CUST.FIN"
+                  fileUpdated = maintLogRecord<11>
+                  if fileUpdated = childFileName then
+                     foundUDCustFin = @true     ;* only one record
+
+                     attrUpdatedDate = maintLogRecord<2>
+                     attrUpdatedTime = maintLogRecord<3>
+                     attrUpdated =  maintLogRecord<5>
+
+                     letsDoIt = @false
+                     begin case
+                        case oconv(attrUpdatedDate,'d4/') > oconv(lastRunDate,'d4/')
+                           letsDoIt = @true
+                        case oconv(attrUpdatedDate,'d4/') = oconv(lastRunDate,'d4/') and oconv(attrUpdatedTime,'mth') > oconv(lastRunTime,'mth')
+                           letsDoIt = @true
+                        case 1
+                     end case
+
+                      if letsDoIt = @true then
+                        * Read actual updated UD.CUST.FIN record
+                        read udCustFinRecord from udCustFinFile,custId then
+                           ccFlag = udCustFinRecord<1>
+                           surchargeFlag = udCustFinRecord<2>
+                           ccFlagHist = udCustFinRecord<3>   ;* if hist 0 and ccFlag = 1 then delete
+
+                           * -- CC Logic --  UD.CUST.FIN attr<1> 1=exclude
+                           if ccFlag = "" or ccFlag = 0 then
+                              ccIncludeList<1,-1> = custId
+                              ccFlagHist = 0
+                              udCustFinRecord<3> = ccFlagHist           ;* write out hist flag
+                              write udCustFinRecord on udCustFinFile,custId
+                           end else
+                              * -- Check for delete --
+                              if ccFlagHist = 0 and ccFlag = 1 then
+                                 ccDeleteList<1,-1> = custId
+                                 ccFlagHist = 1
+                                 udCustFinRecord<3> = ccFlagHist           ;* write out hist flag
+                                 write udCustFinRecord on udCustFinFile,custId
+                                 cmtVariable = maintLogDesc:ccFlagHist:" to ":ccFlag
+                                 * call Maint log to write out deletes to MAINT.LOG file
+                                 MAINT.LOG.CMT "CUSTOMER",custId,cmtVariable
+                              end else
+                                 if ccFlag = 1 then
+                                    ccExcludeList<1,-1> = custId
+                                 end
+                              end
+                           end
+
+                           * -- SURcharge Logic -- UD.CUST.FIN attr<2> 1=exclude
+                           if surchargeFlag = "" or surchargeFlag = 0 then
+                              surchargeIncludeList<1,-1> = custId
+                           end else
+                              if surchargeFlag = 1 then
+                                 surchargeExcludeList<1,-1> = custId
+                              end
+                           end
+                        end
+                     end
+                  end else
+                     * Move to next log entry in the chain
+                     nextLogId = maintLogRecord<1>
+                  end
+
+               repeat
+
+            end
+         end
+
+      repeat
+
+      * --- Set up iiList for both API calls ---
+      iiList = ''  ;  ooList = '' ; eeList = ''
+      iiList<1>  = 'PUT'                  ;* HC for now httpMethod required (GET/PUT/DELETE)
+      iiList<2>  = apiCardUri             ;* required default to payment card api
+      iiList<3>  = "Inclusion"            ;* Inclusion/Exclusion/NoRestriction)
+      iiList<4>  = buyerArray             ;* request body array of cust ids
+      iiList<5>  = dcount(buyerArray,@vm) ;* custCnt if over 10k then will have to send
+      iiList<6>  = env                    ;* env dev-test-prod for logging
+      iiList<7>  = httpTimeout
+      iiList<8>  = useApiLogs             ;* (1=true turn on logging API.LOGS)
+      iiList<9>  = loggingLevel           ;* (numeric)
+      iiList<10> = useProtocolLogging     ;* (ON/OFF)
+      iiList<11> = httpVersion            ;* 1.1
+      iiList<12> = loggerName             ;* prgName date time env
+      iiList<13> = tenantId
+      iiList<14> = maxSendCnt
+      iiList<15> = sleepTime
+      iiList<16> = apiKey
+      iiList<17> = header
+      iiList<18> = headerValue
+      iiList<19> = troubleShooting
+
+      * Case: Pilot Mode - Call both APIs PUT with the Inclusion list
+      if pilotMode = @true then
+         iiList<3> = "Inclusion"            ;* Set restriction type to "Inclusion"
+         iiList<4> = buyerArray             ;* Set the payload to the buyerArray
+         call UD.BILLT.CCSRCH(iiList,ooList,eeList)  ;* Call CCPMT API with Inclusion
+
+         httpStatusCode = ooList<1>
+         correlationId = ooList<2>
+         responseHeaders = ooList<3>
+         responseData = ooList<4>
+
+         if eeList then
+            eList = eeList
+            gosub logMsg
+         end
+
+         * Case: Pilot Mode Second Api call Inclusion Surcharge
+         ooList = '' ; eeList = ''
+         iiList<2> = apiSCUri                        ;* Change URI to surcharge
+
+         call UD.BILLT.CCSRCH(iiList,ooList,eeList)  ;* Call CCSRH API with Inclusion
+
+         httpStatusCode = ooList<1>
+         correlationId = ooList<2>
+         responseHeaders = ooList<3>
+         responseData = ooList<4>
+
+         if eeList then
+            eList = eeList
+            gosub logMsg
+         end
+
+      end else
+         ccExclude = @false
+         ccInclude = @false
+         ccDelete = @false
+         scInclude = @false
+         scExclude = @false
+
+         * CCPMT Exclusion first or it removes everything PUT
+         if ccExcludeList # "" then
+            ooList = '' ; eeList = ''
+            iiList<2>  = apiCardUri
+            iiList<3> = "Exclusion"
+            iiList<4> = ccExcludeList
+            cntExList = dcount(ccExcludeList,@vm)
+
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList)   ;* Call CCPMT API with Exclusion
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               ccExclude = @true
+               uri = 'paymentsettings/CARD/buyeraccounts'
+               gosub trackInfoLog
+            end
+         end
+
+         * SURCHARGE Exclusion first or it deletes all of them
+         if surchargeExcludeList # "" then
+            ccExclude = @false
+            ccInclude = @false
+            ccDelete = @false
+            scInclude = @false
+            scExclude = @false
+
+            iiList<1> = 'PUT'
+            iiList<2> = apiSCUri
+            iiList<3> = "Exclusion"
+            iiList<4> = surchargeExcludeList           ;* Set Surcharge Exclusion List
+            cntScExc = dcount(surchargeExcludeList,@vm)
+
+            ooList = '' ; eeList = ''
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList) ;* Call CCSRH API with Exclusion
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               scExclude = @true
+               uri = 'paymentsettings/SURCHARGING/buyeraccounts'
+               gosub trackInfoLog
+            end
+         end
+
+         * CCPMT Inclusion
+         if ccIncludeList # "" then
+            ccExclude = @false
+            ccInclude = @false
+            ccDelete = @false
+            scInclude = @false
+            scExclude = @false
+
+            ooList = '' ; eeList = ''
+            iiList<2>  = apiCardUri
+            iiList<3> = "Inclusion"
+            iiList<4> = ccIncludeList
+            cntInList = dcount(ccIncludeList,@vm)
+
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList)   ;* Call CCPMT API with Inclusion
+
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               ccInclude = @true
+               uri = 'paymentsettings/CARD/buyeraccounts'
+               gosub trackInfoLog
+            end
+         end
+
+         * SURCHARGE Inclusion
+         if surchargeIncludeList # "" then
+            ccExclude = @false
+            ccInclude = @false
+            ccDelete = @false
+            scInclude = @false
+            scExclude = @false
+
+            iiList<1>  = 'PUT'
+            iiList<2> = apiSCUri                        ;* Change URI to surcharge
+            iiList<3> = "Inclusion"
+            iiList<4> = surchargeIncludeList            ;* Set Surcharge Inclusion List
+            cntScInc = dcount(surchargeIncludeList,@vm)
+
+            ooList = '' ; eeList = ''
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList)  ;* Call CCSRH API with Inclusion
+
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               scInclude = @true
+               uri = 'paymentsettings/SURCHARGING/buyeraccounts'
+               gosub trackInfoLog
+            end
+         end
+
+         * DELETE Surcharge first have to delete both
+         if ccDeleteList # "" then
+            ccExclude = @false
+            ccInclude = @false
+            ccDelete = @false
+            scInclude = @false
+            scExclude = @false
+
+            ooList = '' ; eeList = ''
+            iiList<1> = "DELETE"
+            iiList<2> = apiSCUri            ;* Change URI to surcharge
+            iiList<3> = ''
+            iiList<4> = ccDeleteList
+            cntDeList = dcount(ccDeleteList,@vm)
+
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList)   ;* Call Surcharge API delete
+
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               ccDelete = @true
+               uri = 'paymentsettings/SURCHARGING/buyeraccounts'
+               gosub trackInfoLog
+            end
+
+            * DELETE CCPMT&Surcharge both
+            ooList = '' ; eeList = ''
+            iiList<2>  = apiCardUri               ;* Change URI to card
+            iiList<3> = ''
+
+            call UD.BILLT.CCSRCH(iiList,ooList,eeList)   ;* Call CCPMT API delete
+
+            httpStatusCode = ooList<1>
+            correlationId = ooList<2>
+            responseHeaders = ooList<3>
+            responseData = ooList<4>
+
+            if eeList then
+               eList = eeList
+               gosub logMsg
+            end
+            if infoLogFlag = @true then
+               ccDelete = @true
+               uri = 'paymentsettings/CARD/buyeraccounts'
+               gosub trackInfoLog
+            end
+         end
+      end
+
+      writev date() on ctrlFile,pgmName,21
+      writev time() on ctrlFile,pgmName,22
+
+      return
+
+
+********
+startUp:
+********
+
+      * CONTROL>UD.PH.BILLT.PAY.SVC always the programs name.
+      * Params Parameter records which can be change via a deployment or at tcl depending on the developers level
+      read pgmControlRecord from ctrlFile,pgmName then
+         paymentSurchargeUri = raise(pgmControlRecord<1>)
+         devApiKey = pgmControlRecord<2>
+         prodApiKey = pgmControlRecord<3>
+         header = pgmControlRecord<4>
+         headerValue = pgmControlRecord<5>
+         maxSendCnt = pgmControlRecord<6> + 0         ;* making sure it is an integer and setting it to 0
+         sleepTime = pgmControlRecord<7> + 0          ;* After I hit my maxSendCnt how long do I have to sleep before sending again
+         devTenantId = pgmControlRecord<8>            ;* Dev tenantId obtained via postman call or if you cod it in here which I did not
+         prodTenantId = pgmControlRecord<9>           ;* Prod tennatId I used python and postman which will be attached to the ticket above
+         tclCommand = pgmControlRecord<10>            ;* selects change often so param is easier to change vs code
+         httpVersion = pgmControlRecord<11>
+         useProtocolLogging = pgmControlRecord<12>    ;* ON/OFF
+         loggingLevel = pgmControlRecord<13>          ;* 0,10,50,100
+         loggingName = pgmControlRecord<14>           ;* program name*date*time
+         loggerName = change(loggingName,'{DATE}',date())
+         loggerName = change(loggerName,'{TIME}',time())
+         useApiLogs = pgmControlRecord<15>            ;* write to API.LOGS 1=true 0=false
+         httpTimeOut = pgmControlRecord<16>           ;* 120000 = 2 minutes
+         paymentCardUri = raise(pgmControlRecord<17>) ;* cc payment uri
+         pilotMode = pgmControlRecord<18>             ;* BT for PAYMENT and SURCHARGE
+         runPid = pgmControlRecord<19>                ;* pid number for phantom process
+         childFileName = pgmControlRecord<20>         ;* UD.CUST.FILE
+         lastRunDate = pgmControlRecord<21>
+         lastRunTime = pgmControlRecord<22>
+         emailFrom = pgmControlRecord<23>
+         emailTo = pgmControlRecord<24>
+         troubleShooting = pgmControlRecord<25>       ;* troubleshooting = @true then crt will display
+         ccEmail = pgmControlRecord<26>
+         infoLogFlag = pgmControlRecord<27>           ;* if turned on it will email api uri request data
+         emailSubject = pgmControlRecord<28>
+         maintLogDesc = pgmControlRecord<29>          ;* use when calling MAINT.LOG.CMT program
+      end
+
+      * find system env: eclipse-dev, eclipse-test, eclipse-prod-db
+      call UD.HOSTNAME(SHORT.HOSTNAME, "", LONG.HOSTNAME,"")
+      thisBox = field(SHORT.HOSTNAME,"-",2,99)
+      begin case
+         case thisBox = 'dev'
+            env = 'DEV'
+            apiKey = devApiKey
+            apiSCUri = paymentSurchargeUri<1,1>
+            apiCardUri = paymentCardUri<1,1>
+            tenantId = devTenantId
+            loggerName = change(loggerName,'{ENV}',env)
+            emailSubject := "*":env
+         case thisBox = 'test'
+            env = 'TEST'
+            apiKey = devApiKey
+            apiSCUri = paymentSurchargeUri<1,1>
+            apiCardUri = paymentCardUri<1,1>
+            tenantId = devTenantId
+            loggerName = change(loggerName,'{ENV}',env)
+            emailSubject := "*":env
+         case 1
+            env = 'PROD'
+            apiKey = prodApiKey
+            apiSCUri = paymentSurchargeUri<2,1>
+            apiCardUri = paymentCardUri<2,1>
+            tenantId = prodTenantId
+            loggerName = change(loggerName,'{ENV}',env)
+            emailSubject := "*":env
+      end case
+
+      * get my pid id & Term session type
+      pidNumber = getpid()
+      termId = @TTY
+
+      phantomProc = @false
+
+      if (termId = 'phantom' or termId = 'console') then
+         phantomProc = @true
+      end
+
+      if phantomProc = @true then
+         * Verify only one phantom is running at a time
+         if runPid # "" then
+            * call ut.pids.get returns all running pip ids
+            UT.PIDS.GET RUNNING.PIDS
+            tempRunningPids = RUNNING.PIDS
+
+            locate runPid in tempRunningPids setting isRunning else isRunning = @false
+            * pidNumber=pulled from system
+            * runPid pulled from CONTROL->UD.PH.BILLT.PAY.SVC
+            * isRunning=1(pulled ids from system == stored Id in control file)
+            if isRunning and (runPid # pidNumber) then
+
+               phantomMsg = "UD.PH.BILLT.PAY.SVC already running!  ":runPid
+               SEND.MESSAGE 'Phantom UD.PH.BILLT.PAY.SVC::',userId, phantomMsg
+               gosub logMsg
+               sleep 5
+
+               * Exit immediately without writing last action record.  Keep previous entry.
+               gosub exitToCallingProgram
+            end
+            * control file pid #= system pull ids
+            * Not actually running... clean up the Ctrl Rec.
+            delete ctrlFile, pgmName
+         end
+
+         writev pidNumber on ctrlFile,pgmName,19
+      end
+
+      return
+
+*************
+trackInfoLog:
+*************
+
+      infoMessageList := "Http Status:  ":httpStatusCode:"  CorrelationId: ":correlationId:crlf
+      infoMessageList := "Method:  ":iiList<1>:" Uri:  ":uri:crlf
+
+      begin case
+         case ccExclude = @true
+            infoMessageList := "Restriction Type:  ":iiList<3>:crlf
+            infoMessageList := "CC Exclusion Cnt: ":cntExList:" Id: ":change(ccExcludeList,@vm,","):crlf
+         case ccInclude = @true
+            infoMessageList := "Restriction Type:  ":iiList<3>:crlf
+            infoMessageList := "CC Inclusion Cnt: ":cntInList:" Id: ":change(ccIncludeList,@vm,","):crlf
+         case ccDelete = @true
+            infoMessageList := "Delete Cnt: ":cntDeList:" Id: ":change(ccDeleteList,@vm,","):crlf
+         case scInclude = @true
+            infoMessageList := "Restriction Type:  ":iiList<3>:crlf
+            infoMessageList := "Surcharge Inclusion Cnt: ":cntScInc:" Id: ":change(surchargeIncludeList,@vm,","):crlf
+         case scExclude = @true
+            infoMessageList := "Restriction Type:  ":iiList<3>:crlf
+            infoMessageList := "Surcharge Exclusion Cnt: ":cntScExc:" Id: ":change(surchargeExcludeList,@vm,","):crlf
+         case 1
+      end case
+
+      infoMessageList := crlf
+
+      return
+
+*******
+logMsg:
+*******
+
+    * Log Message Phantom Message goes to PHANTOM.STATUS CRT to screen or Email
+
+    begin case
+       case phantomMsg # ""
+          if phantomProc = @true then
+             phantomMsg := "::Env::":env:" Date::":date():" Time::":time()
+             write phantomMsg on phstFile, pidNumber
+          end else
+             crt phantomMsg "L#70"
+          end
+       case runMsg # ""
+          crt runMsg "L#70"
+       case eeList # "" or errMsg # ""
+          * keep track of errorMessage
+          errorMessageList := "Review BillTrust API Status: ":eList<1>:crlf
+          errorMessageList := "ErrorCodes:":eList<4>:"  ErrorName: ":eList<3>:crlf
+          errorMessageList := "Error Message: ":eList<2>:crlf:crlf
+     end case
+
+     * Reset Message Variables
+     phantomMsg = ''
+     runMsg = ''
+     errMsg = ''
+
+     return
+
+********
+closeUp:
+********
+
+       * write out logs
+       elapsed = (date() - (beginDate)) * 24 * 60 * 60 + int(time() - (beginTime) + .5)
+       phantomMsg = "Done::UD.PH.BILLT.PAY.SVC::Run Time: ":elapsed: " Selected:: ":selectCnt
+       gosub logMsg
+
+      if errorMessageList # '' then
+         errorMessageList := "Mode: ":pilotMode:" Method: ":iiList<1>:crlf:crlf
+         errorMessageList := "CorrelationId: ":correlationId:crlf:crlf
+         errorMessageList := "resp: ":ooList<4>
+         emailBody = errorMessageList
+         gosub sendEmail
+      end
+
+      if infoMessageList # '' then
+         infoMessageList := "INFO - User Select Cnt: ":selectCnt:" Mode: ":pilotMode:" RanBy: ":userId:crlf
+         emailBody = infoMessageList
+         gosub sendEmail
+      end
+
+      return
+
+**********
+sendEmail:
+**********
+
+      bccEmail = '' ; attachList = '' ; attachType = '' ; contentType = ''
+
+      body = emailBody
+
+      call STD.EMAIL.SEND(emailSubject,emailFrom,emailTo,ccEmail,bccEmail,body,attachList,errMsg,contentType,attachType)
+      if errMsg then
+         svrStatus = -1
+         svrCtrlCode = 6
+         svrCtrlName = 'errSubroutine'
+         svrCtrlMessage = "STD.EMAIL.SEND: ":errMsg
+         gosub logMsg
+         return
+      end
+
+      return
+
+*********************
+exitToCallingProgram:
+*********************
+
+return
+
+!RB13021~05/12/25~09:09
